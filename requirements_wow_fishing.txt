@@ -1,5 +1,4 @@
 PySide6>=6.7
-dxcam>=0.0.5
-opencv-python>=4.9
+soundcard>=0.4.3
 numpy>=1.26
 PyAutoGUI>=0.9.54
