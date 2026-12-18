@@ -295,7 +295,7 @@ class FloatingPanel(QWidget):
         )
 
         # 匹配度
-        self.match_label = QLabel("匹配度：—")
+        self.match_label = QLabel("检测分数：—")
 
         self.panel_layout.addWidget(
             self.match_label
@@ -415,7 +415,7 @@ class FloatingPanel(QWidget):
     def update_match(self, score):
 
         self.match_label.setText(
-            f"匹配度：{score:.3f}"
+            f"检测分数：{score:.2f}"
         )
 
     def set_running(self, running):
@@ -483,7 +483,7 @@ class MainWindow(QWidget):
         root.addWidget(intro)
 
         # 识别设置
-        settings = QGroupBox("2. 识别设置")
+        settings = QGroupBox("声音检测设置")
 
         sl = QVBoxLayout(settings)
 
@@ -615,7 +615,7 @@ class MainWindow(QWidget):
         )
 
         self.match_label = QLabel(
-            "匹配度：—"
+            "检测分数：—"
         )
 
         root.addWidget(
