@@ -1,0 +1,40 @@
+
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements_wow_fishing.txt
+          pip install pyinstaller
+
+      - name: Build EXE
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --windowed --onefile `
+            --name WoW_Auto_Fishing `
+            --add-data "wow_fishing_template.wav;." `
+            wow_auto_fishing_v2.py
+
+      - name: Upload EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: WoW-Auto-Fishing-Windows
+          path: dist/WoW_Auto_Fishing.exe
+          if-no-files-found: error
