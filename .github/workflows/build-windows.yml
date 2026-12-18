@@ -31,8 +31,7 @@ jobs:
         run: |
           pyinstaller --noconfirm --clean --windowed --onefile `
             --name WoW_Auto_Fishing `
-            --collect-all dxcam `
-            --collect-all cv2 `
+            --collect-all soundcard `
             --collect-all numpy `
             --collect-all PySide6 `
             wow_auto_fishing_v2.py
