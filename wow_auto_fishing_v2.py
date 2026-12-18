@@ -87,7 +87,7 @@ class AudioWorker(QThread):
     def run(self):
         try:
             mic = get_loopback()
-            sr = int(mic.samplerate)
+            sr = int(sc.default_samplerate())
             keep = len(self.template) + int(TARGET_SR * 0.35)
             history = np.zeros(0, dtype=np.float32)
             last_trigger = 0.0
@@ -129,7 +129,7 @@ class RecorderWorker(QThread):
     def run(self):
         try:
             mic = get_loopback()
-            sr = int(mic.samplerate)
+            sr = int(sc.default_samplerate())
             self.finished_recording.emit(None, f"准备录制；当前设备：{sc.default_speaker().name}")
             with mic.recorder(samplerate=sr, channels=2) as recorder:
                 # Capture a short window; user should cause the bobber sound once during it.
