@@ -69,9 +69,10 @@ class AudioWorker(QThread):
     detected = Signal(float)
     failed = Signal(str)
 
-    def __init__(self, sensitivity, cooldown, second_delay, monitor_only):
+    def __init__(self, sensitivity, sound_threshold_db, cooldown, second_delay, monitor_only):
         super().__init__()
         self.sensitivity = int(sensitivity)
+        self.sound_threshold_db = float(sound_threshold_db)
         self.cooldown = float(cooldown)
         self.second_delay = float(second_delay)
         self.monitor_only = bool(monitor_only)
@@ -139,12 +140,15 @@ class AudioWorker(QThread):
 
                     db_gate = 13.0 - self.sensitivity * 0.75
                     flux_gate = 0.42 - self.sensitivity * 0.025
-                    candidate = (
+
+                    # 绝对音量门槛：过滤低于用户设定 dBFS 的环境声音
+                    sound_gate = db >= self.sound_threshold_db
+                    candidate = sound_gate and (
                         (db_rise >= db_gate and flux >= flux_gate)
                         or (db_rise >= db_gate + 5.0 and flux_ratio >= 1.25)
                         or (db_rise >= 3.5 and flux_ratio >= 2.8)
                     )
-                    strong = db_rise >= db_gate + 8.0 and flux_ratio >= 1.8
+                    strong = candidate and db_rise >= db_gate + 8.0 and flux_ratio >= 1.8
                     recent_candidates.append(bool(candidate))
                     confirmed = sum(recent_candidates) >= 2 or (candidate and strong)
 
@@ -514,6 +518,18 @@ class MainWindow(QWidget):
 
         sl.addLayout(row1)
 
+        # 绝对声音阈值
+        row_sound = QHBoxLayout()
+        row_sound.addWidget(QLabel("声音阈值（dB，越接近 0 越不敏感）："))
+
+        self.sound_threshold = QDoubleSpinBox()
+        self.sound_threshold.setRange(-60.0, -5.0)
+        self.sound_threshold.setSingleStep(1.0)
+        self.sound_threshold.setSuffix(" dBFS")
+        self.sound_threshold.setValue(-35.0)
+        row_sound.addWidget(self.sound_threshold)
+        sl.addLayout(row_sound)
+
         row2 = QHBoxLayout()
 
         row2.addWidget(
@@ -632,8 +648,8 @@ class MainWindow(QWidget):
 
         # 使用说明
         note = QLabel(
-            "检测原理：实时分析系统声音的音量突增与频谱变化，不要求每次上鱼音效完全相同。"
-            "启动后先建立环境音基线。\n"
+            "检测原理：实时分析系统声音的音量突增与频谱变化，并要求声音达到设定的绝对音量阈值。"
+            "不要求每次上鱼音效完全相同。启动后先建立环境音基线。\n"
             "建议先勾选“仅监测”，观察真正上鱼时是否出现检测提示，再取消勾选启用自动按键。\n"
             "F8：开始/停止监听。"
         )
@@ -660,6 +676,7 @@ class MainWindow(QWidget):
 
         self.worker = AudioWorker(
             self.threshold.value(),
+            self.sound_threshold.value(),
             self.cooldown.value(),
             self.second_delay.value(),
             self.monitor_only.isChecked()
