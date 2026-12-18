@@ -8,9 +8,8 @@ from pathlib import Path
 
 import numpy as np
 import soundcard as sc
-from scipy.signal import resample_poly
 
-from PySide6.QtCore import Qt, Signal, QThread, QPoint
+from PySide6.QtCore import Qt, Signal, QThread, QPoint, QTimer
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QDoubleSpinBox, QMessageBox,
@@ -58,26 +57,6 @@ def get_loopback():
         raise RuntimeError("无法打开系统回环音频设备。")
 
     return mic
-
-
-def to_mono_16k(audio, source_sr):
-    """转换成 16kHz 单声道音频。"""
-
-    audio = np.asarray(audio, dtype=np.float32)
-
-    if audio.ndim == 2:
-        audio = audio.mean(axis=1)
-
-    if int(source_sr) != TARGET_SR:
-        g = gcd(int(source_sr), TARGET_SR)
-
-        audio = resample_poly(
-            audio,
-            TARGET_SR // g,
-            int(source_sr) // g
-        ).astype(np.float32)
-
-    return audio
 
 
 # ============================================================
