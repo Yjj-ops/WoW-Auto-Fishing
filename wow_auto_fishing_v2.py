@@ -26,6 +26,7 @@ if not TEMPLATE_PATH.exists() and BUNDLED_TEMPLATE_PATH.exists():
     except Exception:
         TEMPLATE_PATH = BUNDLED_TEMPLATE_PATH
 TARGET_SR = 16000
+AUDIO_SAMPLE_RATE = 48000
 BLOCK_FRAMES = 2048
 
 
@@ -87,7 +88,7 @@ class AudioWorker(QThread):
     def run(self):
         try:
             mic = get_loopback()
-            sr = int(sc.default_samplerate())
+            sr = AUDIO_SAMPLE_RATE
             keep = len(self.template) + int(TARGET_SR * 0.35)
             history = np.zeros(0, dtype=np.float32)
             last_trigger = 0.0
@@ -129,7 +130,7 @@ class RecorderWorker(QThread):
     def run(self):
         try:
             mic = get_loopback()
-            sr = int(sc.default_samplerate())
+            sr = AUDIO_SAMPLE_RATE
             self.finished_recording.emit(None, f"准备录制；当前设备：{sc.default_speaker().name}")
             with mic.recorder(samplerate=sr, channels=2) as recorder:
                 # Capture a short window; user should cause the bobber sound once during it.
