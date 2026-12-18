@@ -130,6 +130,7 @@ class CaptureSource:
         self.backend = "DXcam"
         self.camera = None
         self.obs = None
+        self.obs_first_frame = None
 
     def start_dxcam(self):
         self.stop()
@@ -139,24 +140,37 @@ class CaptureSource:
         self.camera.start(target_fps=CAPTURE_FPS, video_mode=True)
         self.backend = "DXcam"
 
-    def start_obs(self, index):
+    def start_obs(self, index, api_name):
         self.stop()
-        cap = cv2.VideoCapture(int(index), cv2.CAP_DSHOW)
+        api = cv2.CAP_DSHOW if api_name == "DirectShow" else cv2.CAP_MSMF
+        cap = cv2.VideoCapture(int(index), api)
         if not cap.isOpened():
             cap.release()
             raise RuntimeError(
-                f"无法打开摄像头设备 {index}。请先在 OBS 中启动“虚拟摄像头”，"
-                "并确认没有其他程序占用它。")
+                f"无法打开摄像头设备 {index}（{api_name}）。"
+                "请确认 OBS 虚拟摄像头已启动，且未被其他程序占用。")
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, 2560)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1440)
         cap.set(cv2.CAP_PROP_FPS, 30)
+        # Read once immediately so a failed/black source is reported early.
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            cap.release()
+            raise RuntimeError(
+                f"设备 {index}（{api_name}）已打开，但没有输出视频帧。"
+                "请检查 OBS 虚拟摄像头是否正在运行。")
         self.obs = cap
         self.backend = "OBS"
+        self.obs_first_frame = frame
 
     def read(self):
         if self.backend == "DXcam" and self.camera is not None:
             return self.camera.get_latest_frame()
         if self.backend == "OBS" and self.obs is not None:
+            if self.obs_first_frame is not None:
+                frame = self.obs_first_frame
+                self.obs_first_frame = None
+                return frame
             ok, frame = self.obs.read()
             return frame if ok else None
         return None
@@ -316,11 +330,13 @@ class MainWindow(QMainWindow):
         self.source_combo = QComboBox()
         self.source_combo.addItems(["DXcam 屏幕捕获", "OBS 虚拟摄像头"])
         source_row.addWidget(self.source_combo)
-        source_row.addWidget(QLabel("OBS 设备编号："))
-        self.obs_index = QSpinBox()
-        self.obs_index.setRange(0, 12)
-        self.obs_index.setValue(0)
-        source_row.addWidget(self.obs_index)
+        source_row.addWidget(QLabel("摄像头设备："))
+        self.obs_device_combo = QComboBox()
+        self.obs_device_combo.addItem("先点击扫描摄像头", None)
+        source_row.addWidget(self.obs_device_combo, 1)
+        self.scan_camera_button = QPushButton("扫描摄像头")
+        self.scan_camera_button.clicked.connect(self.scan_cameras)
+        source_row.addWidget(self.scan_camera_button)
         root.addLayout(source_row)
 
         buttons = QHBoxLayout()
@@ -372,7 +388,7 @@ class MainWindow(QMainWindow):
         self.hint = QLabel(
             "建议：框选鱼漂可能出现的整片水面（不要只框鱼漂）。先手动抛竿并观察预览；"
             "黄色框是算法当前锁定的动态候选，不代表已准确识别鱼漂。F8 开始/停止监测。"
-            "OBS 模式需先在 OBS 启动虚拟摄像头，设备编号可从 0 开始逐个测试。"
+            "OBS 模式需先在 OBS 启动虚拟摄像头，再点击“扫描摄像头”选择有画面的设备。"
         )
         self.hint.setWordWrap(True)
         self.hint.setStyleSheet("color:#7d8794;")
@@ -398,7 +414,48 @@ class MainWindow(QMainWindow):
         if self.source_combo.currentIndex() == 0:
             self.capture.start_dxcam()
         else:
-            self.capture.start_obs(self.obs_index.value())
+            item = self.obs_device_combo.currentData()
+            if not item:
+                raise RuntimeError("请先点击“扫描摄像头”，再选择 OBS Virtual Camera 对应的设备。")
+            index, api_name = item
+            self.capture.start_obs(index, api_name)
+
+    def scan_cameras(self):
+        self.obs_device_combo.clear()
+        self.obs_device_combo.addItem("正在扫描，请稍候…", None)
+        QApplication.processEvents()
+        found = []
+        apis = [("DirectShow", cv2.CAP_DSHOW), ("Media Foundation", cv2.CAP_MSMF)]
+        for api_name, api in apis:
+            for index in range(10):
+                cap = cv2.VideoCapture(index, api)
+                if not cap.isOpened():
+                    cap.release()
+                    continue
+                ok, frame = cap.read()
+                if ok and frame is not None:
+                    brightness = float(np.mean(frame))
+                    note = "有画面" if brightness > 2.0 else "已打开但画面全黑"
+                    found.append((index, api_name, note))
+                else:
+                    found.append((index, api_name, "已打开但未读到画面"))
+                cap.release()
+        self.obs_device_combo.clear()
+        if not found:
+            self.obs_device_combo.addItem("未发现可读取的摄像头", None)
+            QMessageBox.warning(
+                self, "扫描结果",
+                "没有发现可读取的摄像头设备。请确认 OBS 虚拟摄像头已启动。"
+                "如果仍无设备，可能是 OBS 虚拟摄像头驱动未正确注册。")
+            return
+        for index, api_name, note in found:
+            self.obs_device_combo.addItem(
+                f"设备 {index} / {api_name}（{note}）",
+                (index, api_name))
+        QMessageBox.information(
+            self, "扫描完成",
+            "扫描到以下设备。优先选择标注“有画面”的项目；"
+            "如果同一编号出现两次，优先尝试 DirectShow。")
 
     def toggle_preview(self):
         if not self.previewing:
