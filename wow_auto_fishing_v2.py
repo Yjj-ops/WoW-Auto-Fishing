@@ -1,1138 +1,470 @@
+# -*- coding: utf-8 -*-
+"""WoW Auto Fishing - visual bobber detector (Windows).
 
+Uses DXcam/Desktop Duplication for screen capture and OpenCV for motion analysis.
+The user selects a region around the bobber. F8 toggles monitoring.
+"""
 import sys
 import time
-import threading
-import shutil
-from math import gcd
+import ctypes
+from collections import deque
 from pathlib import Path
 
+import cv2
+import dxcam
 import numpy as np
-import soundcard as sc
-import soundfile as sf
-from scipy.signal import resample_poly, correlate
-
-from PySide6.QtCore import Qt, Signal, QThread, QPoint
-from PySide6.QtWidgets import (
-    QApplication, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QPushButton, QDoubleSpinBox, QMessageBox,
-    QGroupBox, QFrame
-)
-
 import pyautogui
 
-
-# ============================================================
-# 1. 基础配置
-# ============================================================
-
-APP_DIR = (
-    Path(sys.executable).resolve().parent
-    if getattr(sys, "frozen", False)
-    else Path(__file__).resolve().parent
+from PySide6.QtCore import Qt, QTimer, QRect
+from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QLabel, QPushButton, QVBoxLayout,
+    QHBoxLayout, QFormLayout, QDoubleSpinBox, QSpinBox, QGroupBox,
+    QMessageBox
 )
 
-RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR))
-
-TEMPLATE_PATH = APP_DIR / "wow_fishing_template.wav"
-BUNDLED_TEMPLATE_PATH = RESOURCE_DIR / "wow_fishing_template.wav"
-
-if not TEMPLATE_PATH.exists() and BUNDLED_TEMPLATE_PATH.exists():
-    try:
-        shutil.copy2(BUNDLED_TEMPLATE_PATH, TEMPLATE_PATH)
-    except Exception:
-        TEMPLATE_PATH = BUNDLED_TEMPLATE_PATH
-
-TARGET_SR = 16000
-AUDIO_SAMPLE_RATE = 48000
-BLOCK_FRAMES = 2048
+APP_NAME = "WoW Auto Fishing - Visual"
+CAPTURE_FPS = 30
+PREVIEW_W = 900
+PREVIEW_H = 506
+pyautogui.PAUSE = 0
+pyautogui.FAILSAFE = True
 
 
-# ============================================================
-# 2. 音频设备
-# ============================================================
+class FramePreview(QLabel):
+    """Aspect-preserving preview with drag-to-select ROI."""
+    def __init__(self):
+        super().__init__("启动画面预览后，在此处框选鱼漂和周围少量水面")
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setMinimumSize(640, 360)
+        self.setStyleSheet("background:#15191f;color:#d7dde5;border:1px solid #46505d;")
+        self.frame_size = None
+        self.pixmap_frame = None
+        self.roi = None
+        self.selecting = False
+        self.drag_start = None
+        self.drag_end = None
+        self.roi_callback = None
 
-def get_loopback():
-    """获取默认播放设备的系统回环录音设备。"""
+    def image_rect(self):
+        if not self.frame_size:
+            return QRect()
+        fw, fh = self.frame_size
+        scale = min(self.width() / fw, self.height() / fh)
+        dw, dh = int(fw * scale), int(fh * scale)
+        return QRect((self.width() - dw) // 2, (self.height() - dh) // 2, dw, dh)
 
-    speaker = sc.default_speaker()
-
-    if speaker is None:
-        raise RuntimeError(
-            "没有找到默认播放设备，请先连接并启用扬声器或耳机。"
+    def set_frame(self, frame):
+        h, w = frame.shape[:2]
+        self.frame_size = (w, h)
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        qimg = QImage(rgb.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
+        self.pixmap_frame = QPixmap.fromImage(qimg)
+        scaled = self.pixmap_frame.scaled(
+            self.size(), Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.FastTransformation
         )
+        self.setPixmap(scaled)
+        self.update()
 
-    mic = sc.get_microphone(
-        id=str(speaker.name),
-        include_loopback=True
-    )
-
-    if mic is None:
-        raise RuntimeError("无法打开系统回环音频设备。")
-
-    return mic
-
-
-def to_mono_16k(audio, source_sr):
-    """转换成 16kHz 单声道音频。"""
-
-    audio = np.asarray(audio, dtype=np.float32)
-
-    if audio.ndim == 2:
-        audio = audio.mean(axis=1)
-
-    if int(source_sr) != TARGET_SR:
-        g = gcd(int(source_sr), TARGET_SR)
-
-        audio = resample_poly(
-            audio,
-            TARGET_SR // g,
-            int(source_sr) // g
-        ).astype(np.float32)
-
-    return audio
-
-
-# ============================================================
-# 3. 声音匹配
-# ============================================================
-
-def normalized_match(buffer, template):
-    """计算模板与当前音频之间的最大归一化相关度。"""
-
-    if len(buffer) < len(template):
-        return 0.0
-
-    x = buffer.astype(np.float32, copy=False)
-    t = template.astype(np.float32, copy=False)
-
-    t = t - np.mean(t)
-
-    t_norm = np.linalg.norm(t) + 1e-9
-
-    scores = correlate(
-        x,
-        t,
-        mode="valid",
-        method="fft"
-    )
-
-    sq = np.concatenate((
-        [0.0],
-        np.cumsum(x * x, dtype=np.float64)
-    ))
-
-    win_energy = sq[len(t):] - sq[:-len(t)]
-
-    denom = np.sqrt(
-        np.maximum(win_energy, 1e-12)
-    ) * t_norm
-
-    return float(np.max(np.abs(scores) / denom))
-
-
-# ============================================================
-# 4. 音频监听线程
-# ============================================================
-
-class AudioWorker(QThread):
-
-    status = Signal(str)
-    level = Signal(float)
-    detected = Signal(float)
-    failed = Signal(str)
-
-    def __init__(
-        self,
-        template,
-        threshold,
-        cooldown,
-        second_delay
-    ):
-        super().__init__()
-
-        self.template = template
-        self.threshold = threshold
-        self.cooldown = cooldown
-        self.second_delay = second_delay
-
-        self._stop_event = threading.Event()
-
-    def stop(self):
-        self._stop_event.set()
-
-    def run(self):
-
-        try:
-            mic = get_loopback()
-
-            # 统一使用固定采样率
-            sr = AUDIO_SAMPLE_RATE
-
-            keep = len(self.template) + int(TARGET_SR * 0.35)
-
-            history = np.zeros(0, dtype=np.float32)
-
-            last_trigger = 0.0
-
-            speaker = sc.default_speaker()
-
-            self.status.emit(
-                f"正在监听系统声音：{speaker.name}"
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        p = QPainter(self)
+        bounds = self.image_rect()
+        if self.roi and self.frame_size and bounds.width() > 0:
+            fw, fh = self.frame_size
+            x, y, w, h = self.roi
+            r = QRect(
+                bounds.x() + round(x * bounds.width() / fw),
+                bounds.y() + round(y * bounds.height() / fh),
+                round(w * bounds.width() / fw),
+                round(h * bounds.height() / fh)
             )
+            p.setPen(QPen(QColor(40, 230, 130), 2))
+            p.drawRect(r)
+        if self.selecting and self.drag_start and self.drag_end:
+            p.setPen(QPen(QColor(255, 190, 30), 2, Qt.PenStyle.DashLine))
+            p.drawRect(QRect(self.drag_start, self.drag_end).normalized())
+        p.end()
+
+    def begin_selection(self):
+        self.selecting = True
+        self.drag_start = self.drag_end = None
+        self.setCursor(Qt.CursorShape.CrossCursor)
 
-            with mic.recorder(
-                samplerate=sr,
-                channels=2
-            ) as recorder:
-
-                while not self._stop_event.is_set():
-
-                    raw = recorder.record(
-                        numframes=BLOCK_FRAMES
-                    )
-
-                    if self._stop_event.is_set():
-                        break
-
-                    chunk = to_mono_16k(raw, sr)
-
-                    if chunk.size == 0:
-                        continue
-
-                    rms = float(
-                        np.sqrt(
-                            np.mean(chunk * chunk) + 1e-12
-                        )
-                    )
-
-                    self.level.emit(rms)
-
-                    history = np.concatenate(
-                        (history, chunk)
-                    )[-keep:]
-
-                    if len(history) >= len(self.template):
-
-                        score = normalized_match(
-                            history,
-                            self.template
-                        )
-
-                        now = time.monotonic()
-
-                        if (
-                            score >= self.threshold
-                            and now - last_trigger >= self.cooldown
-                        ):
-
-                            last_trigger = now
-
-                            self.detected.emit(score)
-
-                            try:
-
-                                if self._stop_event.is_set():
-                                    break
-
-                                # 第一次空格：收鱼
-                                pyautogui.press("space")
-
-                                self.status.emit(
-                                    "检测到上鱼声音，正在收鱼……"
-                                )
-
-                                # 等待后再次抛竿
-                                if self._stop_event.wait(
-                                    self.second_delay
-                                ):
-                                    break
-
-                                pyautogui.press("space")
-
-                                self.status.emit(
-                                    "已收鱼并重新抛竿，继续监听……"
-                                )
-
-                            except Exception as e:
-
-                                self.failed.emit(
-                                    f"发送空格键失败：{e}"
-                                )
-
-                                break
-
-            self.status.emit("监听已停止")
-
-        except Exception as e:
-
-            self.failed.emit(str(e))
-
-
-# ============================================================
-# 5. 声音模板录制线程
-# ============================================================
-
-class RecorderWorker(QThread):
-
-    finished_recording = Signal(object, str)
-    failed = Signal(str)
-
-    def run(self):
-
-        try:
-
-            mic = get_loopback()
-
-            sr = AUDIO_SAMPLE_RATE
-
-            speaker = sc.default_speaker()
-
-            self.finished_recording.emit(
-                None,
-                f"准备录制；当前设备：{speaker.name}"
-            )
-
-            with mic.recorder(
-                samplerate=sr,
-                channels=2
-            ) as recorder:
-
-                raw = recorder.record(
-                    numframes=int(sr * 3.0)
-                )
-
-            audio = to_mono_16k(raw, sr)
-
-            # 自动选择音量较明显的 0.45 秒
-            win = max(
-                1,
-                int(TARGET_SR * 0.45)
-            )
-
-            if len(audio) < win:
-                raise RuntimeError(
-                    "录音长度不足，请重试。"
-                )
-
-            energy = np.convolve(
-                audio * audio,
-                np.ones(win, dtype=np.float32) / win,
-                mode="valid"
-            )
-
-            center = int(np.argmax(energy)) + win // 2
-
-            start = max(
-                0,
-                center - win // 2
-            )
-
-            end = min(
-                len(audio),
-                start + win
-            )
-
-            start = max(
-                0,
-                end - win
-            )
-
-            sample = audio[start:end].astype(
-                np.float32
-            )
-
-            peak = float(
-                np.max(np.abs(sample))
-            )
-
-            if peak < 0.003:
-
-                raise RuntimeError(
-                    "录音音量太低。请确认游戏声音正在从默认播放设备输出，然后重试。"
-                )
-
-            sample /= max(peak, 1e-6)
-
-            sf.write(
-                str(TEMPLATE_PATH),
-                sample,
-                TARGET_SR
-            )
-
-            self.finished_recording.emit(
-                sample,
-                "声音模板已保存。"
-            )
-
-        except Exception as e:
-
-            self.failed.emit(str(e))
-
-
-# ============================================================
-# 6. 悬浮控制面板
-# ============================================================
-
-class FloatingPanel(QWidget):
-
-    def __init__(self, main_window):
-
-        super().__init__()
-
-        self.main_window = main_window
-
-        self.drag_position = None
-
-        self.expanded = False
-
-        self.setWindowFlags(
-            Qt.WindowType.Tool
-            | Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-        )
-
-        self.setAttribute(
-            Qt.WidgetAttribute.WA_TranslucentBackground
-        )
-
-        self.setWindowTitle("钓鱼辅助悬浮窗")
-
-        self.setFixedSize(76, 76)
-
-        self.setStyleSheet("""
-            QWidget {
-                color: white;
-                font-family: Microsoft YaHei;
-            }
-
-            QFrame#panel {
-                background-color: #252a34;
-                border: 1px solid #596273;
-                border-radius: 12px;
-            }
-
-            QPushButton {
-                background-color: #39465b;
-                border: none;
-                border-radius: 7px;
-                padding: 7px;
-                color: white;
-            }
-
-            QPushButton:hover {
-                background-color: #50617c;
-            }
-
-            QPushButton:disabled {
-                background-color: #555555;
-                color: #aaaaaa;
-            }
-
-            QLabel {
-                color: white;
-            }
-        """)
-
-        self.root = QVBoxLayout(self)
-        self.root.setContentsMargins(0, 0, 0, 0)
-
-        self.panel = QFrame()
-        self.panel.setObjectName("panel")
-
-        self.panel_layout = QVBoxLayout(self.panel)
-
-        self.panel_layout.setContentsMargins(
-            10, 10, 10, 10
-        )
-
-        self.panel_layout.setSpacing(7)
-
-        # 标题栏
-        title_row = QHBoxLayout()
-
-        title = QLabel("🎣 自动钓鱼")
-
-        title.setStyleSheet(
-            "font-weight: bold; font-size: 13px;"
-        )
-
-        self.collapse_btn = QPushButton("－")
-        self.collapse_btn.setFixedWidth(30)
-
-        self.collapse_btn.clicked.connect(
-            self.collapse
-        )
-
-        title_row.addWidget(title)
-        title_row.addStretch()
-        title_row.addWidget(self.collapse_btn)
-
-        self.panel_layout.addLayout(title_row)
-
-        # 状态
-        self.status_label = QLabel("状态：待机")
-        self.status_label.setWordWrap(True)
-
-        self.panel_layout.addWidget(
-            self.status_label
-        )
-
-        # 音量
-        self.level_label = QLabel("音量：—")
-
-        self.panel_layout.addWidget(
-            self.level_label
-        )
-
-        # 匹配度
-        self.match_label = QLabel("匹配度：—")
-
-        self.panel_layout.addWidget(
-            self.match_label
-        )
-
-        # 开始和停止
-        button_row = QHBoxLayout()
-
-        self.start_btn = QPushButton("开始")
-        self.stop_btn = QPushButton("停止")
-
-        self.start_btn.clicked.connect(
-            self.main_window.start_listening
-        )
-
-        self.stop_btn.clicked.connect(
-            self.main_window.stop_listening
-        )
-
-        self.stop_btn.setEnabled(False)
-
-        button_row.addWidget(self.start_btn)
-        button_row.addWidget(self.stop_btn)
-
-        self.panel_layout.addLayout(
-            button_row
-        )
-
-        # 打开主窗口
-        self.open_main_btn = QPushButton(
-            "打开完整设置"
-        )
-
-        self.open_main_btn.clicked.connect(
-            self.show_main_window
-        )
-
-        self.panel_layout.addWidget(
-            self.open_main_btn
-        )
-
-        self.root.addWidget(self.panel)
-
-        # 迷你按钮
-        self.mini_btn = QPushButton("🎣")
-
-        self.mini_btn.setFixedSize(76, 76)
-
-        self.mini_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #263b59;
-                border: 2px solid #6b91c7;
-                border-radius: 38px;
-                color: white;
-                font-size: 29px;
-            }
-
-            QPushButton:hover {
-                background-color: #3d5b83;
-            }
-        """)
-
-        self.mini_btn.clicked.connect(
-            self.expand
-        )
-
-        self.root.addWidget(
-            self.mini_btn
-        )
-
-        self.panel.hide()
-
-        self.move(100, 200)
-
-    def expand(self):
-
-        if self.expanded:
-            return
-
-        self.expanded = True
-
-        self.mini_btn.hide()
-        self.panel.show()
-
-        self.setFixedSize(235, 205)
-
-    def collapse(self):
-
-        if not self.expanded:
-            return
-
-        self.expanded = False
-
-        self.panel.hide()
-        self.mini_btn.show()
-
-        self.setFixedSize(76, 76)
-
-    def show_main_window(self):
-
-        self.main_window.showNormal()
-        self.main_window.raise_()
-        self.main_window.activateWindow()
-
-    def update_status(self, text):
-
-        self.status_label.setText(
-            "状态：" + text
-        )
-
-    def update_level(self, value):
-
-        self.level_label.setText(
-            f"音量：{value:.4f}"
-        )
-
-    def update_match(self, score):
-
-        self.match_label.setText(
-            f"匹配度：{score:.3f}"
-        )
-
-    def set_running(self, running):
-
-        self.start_btn.setEnabled(not running)
-        self.stop_btn.setEnabled(running)
-
-    # 拖动悬浮窗
     def mousePressEvent(self, event):
-
-        if event.button() == Qt.MouseButton.LeftButton:
-
-            self.drag_position = (
-                event.globalPosition().toPoint()
-                - self.frameGeometry().topLeft()
-            )
-
-            event.accept()
+        if self.selecting and event.button() == Qt.MouseButton.LeftButton:
+            self.drag_start = event.position().toPoint()
+            self.drag_end = self.drag_start
+            self.update()
 
     def mouseMoveEvent(self, event):
-
-        if (
-            self.drag_position is not None
-            and event.buttons() & Qt.MouseButton.LeftButton
-        ):
-
-            self.move(
-                event.globalPosition().toPoint()
-                - self.drag_position
-            )
-
-            event.accept()
+        if self.selecting and self.drag_start:
+            self.drag_end = event.position().toPoint()
+            self.update()
 
     def mouseReleaseEvent(self, event):
+        if not (self.selecting and self.drag_start and self.drag_end and self.frame_size):
+            return
+        bounds = self.image_rect()
+        rect = QRect(self.drag_start, self.drag_end).normalized().intersected(bounds)
+        if rect.width() >= 10 and rect.height() >= 10 and bounds.width() > 0:
+            fw, fh = self.frame_size
+            x = round((rect.x() - bounds.x()) * fw / bounds.width())
+            y = round((rect.y() - bounds.y()) * fh / bounds.height())
+            w = round(rect.width() * fw / bounds.width())
+            h = round(rect.height() * fh / bounds.height())
+            roi = (max(0, x), max(0, y), min(w, fw - x), min(h, fh - y))
+            if roi[2] > 0 and roi[3] > 0:
+                self.roi = roi
+                if self.roi_callback:
+                    self.roi_callback(roi)
+        self.selecting = False
+        self.drag_start = self.drag_end = None
+        self.unsetCursor()
+        self.update()
 
-        self.drag_position = None
 
-
-# ============================================================
-# 7. 主窗口
-# ============================================================
-
-class MainWindow(QWidget):
-
+class DXGICapture:
     def __init__(self):
+        self.camera = None
 
+    def start(self):
+        if self.camera is not None:
+            return
+        self.camera = dxcam.create(output_idx=0, output_color="BGR")
+        if self.camera is None:
+            raise RuntimeError("DXcam 初始化失败。请检查显卡驱动和屏幕捕获权限。")
+        self.camera.start(target_fps=CAPTURE_FPS, video_mode=True)
+
+    def read(self):
+        if self.camera is None:
+            return None
+        return self.camera.get_latest_frame()
+
+    def stop(self):
+        if self.camera is not None:
+            try:
+                self.camera.stop()
+                self.camera.release()
+            except Exception:
+                pass
+            self.camera = None
+
+
+class BobberMotionDetector:
+    """Detect abrupt local visual changes against recent ambient-water motion."""
+    def __init__(self):
+        self.roi = None
+        self.previous = None
+        self.reference = None
+        self.recent_scores = deque(maxlen=90)
+        self.recent_hits = deque(maxlen=5)
+        self.last_score = 0.0
+        self.last_threshold = 0.0
+        self.last_motion = 0.0
+
+    def set_roi(self, roi):
+        self.roi = roi
+        self.reset()
+
+    def reset(self):
+        self.previous = None
+        self.reference = None
+        self.recent_scores.clear()
+        self.recent_hits.clear()
+        self.last_score = self.last_threshold = self.last_motion = 0.0
+
+    def process(self, frame, sensitivity, confirm_count):
+        if frame is None or self.roi is None:
+            return False
+        x, y, w, h = self.roi
+        fh, fw = frame.shape[:2]
+        x = max(0, min(x, fw - 1))
+        y = max(0, min(y, fh - 1))
+        w = max(1, min(w, fw - x))
+        h = max(1, min(h, fh - y))
+        crop = frame[y:y+h, x:x+w]
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        gray = cv2.resize(gray, (160, 100), interpolation=cv2.INTER_AREA)
+        gray = cv2.GaussianBlur(gray, (5, 5), 0)
+
+        if self.previous is None:
+            self.previous = gray
+            self.reference = gray.astype(np.float32)
+            return False
+
+        diff = cv2.absdiff(gray, self.previous)
+        ref_u8 = np.clip(self.reference, 0, 255).astype(np.uint8)
+        ref_diff = cv2.absdiff(gray, ref_u8)
+        motion = float(np.mean(diff > 16))
+        scene_change = float(np.mean(ref_diff > 22))
+        mean_delta = float(np.mean(diff)) / 255.0
+        score = 0.62 * motion + 0.25 * scene_change + 0.13 * mean_delta
+
+        # Estimate normal water animation noise from recent observations.
+        if len(self.recent_scores) >= 12:
+            values = np.asarray(self.recent_scores, dtype=np.float32)
+            median = float(np.median(values))
+            mad = float(np.median(np.abs(values - median))) + 0.0005
+            threshold = max(0.035, median + max(0.018, 3.0 * mad))
+        else:
+            threshold = 0.055
+        # Lower sensitivity reduces the trigger threshold.
+        threshold *= (0.65 + sensitivity * 0.9)
+
+        self.last_score = score
+        self.last_threshold = threshold
+        self.last_motion = motion
+        hit = score >= threshold and motion >= 0.025
+        self.recent_hits.append(1 if hit else 0)
+
+        # Slowly adapt the reference only during relatively calm frames.
+        if motion < 0.035:
+            self.reference = 0.992 * self.reference + 0.008 * gray.astype(np.float32)
+        # Do not let a bite spike immediately raise its own baseline.
+        if not hit:
+            self.recent_scores.append(score)
+        self.previous = gray
+
+        needed = max(2, min(5, int(confirm_count)))
+        return sum(self.recent_hits) >= needed
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
         super().__init__()
+        self.setWindowTitle("魔兽世界自动钓鱼 - 视觉识别版")
+        self.resize(980, 790)
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
 
-        self.setWindowTitle(
-            "WoW Auto Fishing - 声音识别辅助"
-        )
+        self.capture = DXGICapture()
+        self.detector = BobberMotionDetector()
+        self.latest_frame = None
+        self.roi = None
+        self.previewing = False
+        self.running = False
+        self.cycle_busy = False
+        self.next_arm_at = 0.0
+        self.last_bite_at = 0.0
+        self.f8_down = False
 
-        self.setMinimumWidth(500)
+        root_widget = QWidget()
+        self.setCentralWidget(root_widget)
+        root = QVBoxLayout(root_widget)
 
-        self.worker = None
-        self.recorder = None
-        self.template = None
+        self.preview = FramePreview()
+        self.preview.roi_callback = self.on_roi_selected
+        root.addWidget(self.preview, 1)
 
-        root = QVBoxLayout(self)
+        buttons = QHBoxLayout()
+        self.preview_button = QPushButton("启动画面预览")
+        self.select_button = QPushButton("框选鱼漂区域")
+        self.select_button.setEnabled(False)
+        self.start_button = QPushButton("开始自动钓鱼")
+        self.stop_button = QPushButton("停止")
+        self.stop_button.setEnabled(False)
+        for b in (self.preview_button, self.select_button, self.start_button, self.stop_button):
+            b.setMinimumHeight(34)
+            buttons.addWidget(b)
+        root.addLayout(buttons)
 
-        intro = QLabel(
-            "正式服声音识别钓鱼辅助\n"
-            "先录制鱼漂上钩音效，再启动监听。"
-            "检测到相似声音时会发送空格键。"
-        )
-
-        intro.setWordWrap(True)
-
-        root.addWidget(intro)
-
-        # 模板设置
-        group = QGroupBox("1. 声音模板")
-
-        gl = QVBoxLayout(group)
-
-        self.template_label = QLabel(
-            "尚未录制模板"
-        )
-
-        gl.addWidget(
-            self.template_label
-        )
-
-        self.record_btn = QPushButton(
-            "录制上鱼声音（3 秒）"
-        )
-
-        self.record_btn.clicked.connect(
-            self.record_template
-        )
-
-        gl.addWidget(
-            self.record_btn
-        )
-
+        group = QGroupBox("识别和抛竿设置")
+        form = QFormLayout(group)
+        self.sensitivity = QDoubleSpinBox()
+        self.sensitivity.setRange(0.10, 1.00)
+        self.sensitivity.setSingleStep(0.05)
+        self.sensitivity.setValue(0.40)
+        self.confirm_frames = QSpinBox()
+        self.confirm_frames.setRange(2, 5)
+        self.confirm_frames.setValue(3)
+        self.recast_delay = QDoubleSpinBox()
+        self.recast_delay.setRange(0.5, 8.0)
+        self.recast_delay.setSingleStep(0.1)
+        self.recast_delay.setValue(2.0)
+        self.cooldown = QDoubleSpinBox()
+        self.cooldown.setRange(3.0, 30.0)
+        self.cooldown.setSingleStep(0.5)
+        self.cooldown.setValue(6.0)
+        self.cast_settle = QDoubleSpinBox()
+        self.cast_settle.setRange(0.5, 10.0)
+        self.cast_settle.setSingleStep(0.5)
+        self.cast_settle.setValue(2.5)
+        form.addRow("灵敏度（低一些更敏感）", self.sensitivity)
+        form.addRow("连续确认次数", self.confirm_frames)
+        form.addRow("起杆后重新抛竿等待（秒）", self.recast_delay)
+        form.addRow("每轮最短冷却（秒）", self.cooldown)
+        form.addRow("抛竿后等待鱼漂稳定（秒）", self.cast_settle)
         root.addWidget(group)
 
-        # 识别设置
-        settings = QGroupBox("2. 识别设置")
-
-        sl = QVBoxLayout(settings)
-
-        row1 = QHBoxLayout()
-
-        row1.addWidget(
-            QLabel("匹配阈值（越高越严格）：")
+        self.status = QLabel("状态：待机。先启动预览并确认能看到游戏画面。")
+        self.roi_status = QLabel("鱼漂区域：未设置")
+        self.metrics = QLabel("变化分数：—    动态阈值：—    区域运动：—")
+        self.hint = QLabel(
+            "使用方法：游戏中先手动抛竿 → 启动画面预览 → 框选鱼漂及周围少量水面 → "
+            "先观察识别分数 → 开始监测。F8 可开始/停止。独占全屏下本窗口可能被游戏遮挡。"
         )
+        self.hint.setWordWrap(True)
+        self.hint.setStyleSheet("color:#7d8794;")
+        root.addWidget(self.status)
+        root.addWidget(self.roi_status)
+        root.addWidget(self.metrics)
+        root.addWidget(self.hint)
 
-        self.threshold = QDoubleSpinBox()
+        self.preview_button.clicked.connect(self.toggle_preview)
+        self.select_button.clicked.connect(self.begin_roi)
+        self.start_button.clicked.connect(self.start_fishing)
+        self.stop_button.clicked.connect(self.stop_fishing)
 
-        self.threshold.setRange(
-            0.30,
-            0.99
-        )
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(max(15, int(1000 / CAPTURE_FPS)))
 
-        self.threshold.setSingleStep(
-            0.02
-        )
+        self.hotkey_timer = QTimer(self)
+        self.hotkey_timer.timeout.connect(self.check_hotkey)
+        self.hotkey_timer.start(80)
 
-        self.threshold.setValue(
-            0.78
-        )
+    def ensure_capture(self):
+        if self.capture.camera is None:
+            self.capture.start()
 
-        row1.addWidget(
-            self.threshold
-        )
-
-        sl.addLayout(row1)
-
-        row2 = QHBoxLayout()
-
-        row2.addWidget(
-            QLabel("触发冷却时间（秒）：")
-        )
-
-        self.cooldown = QDoubleSpinBox()
-
-        self.cooldown.setRange(
-            2.0,
-            20.0
-        )
-
-        self.cooldown.setSingleStep(
-            0.5
-        )
-
-        self.cooldown.setValue(
-            7.0
-        )
-
-        row2.addWidget(
-            self.cooldown
-        )
-
-        sl.addLayout(row2)
-
-        row3 = QHBoxLayout()
-
-        row3.addWidget(
-            QLabel("收鱼后再次按空格的等待时间（秒）：")
-        )
-
-        self.second_delay = QDoubleSpinBox()
-
-        self.second_delay.setRange(
-            0.3,
-            5.0
-        )
-
-        self.second_delay.setSingleStep(
-            0.1
-        )
-
-        self.second_delay.setValue(
-            1.2
-        )
-
-        row3.addWidget(
-            self.second_delay
-        )
-
-        sl.addLayout(row3)
-
-        root.addWidget(settings)
-
-        # 主窗口控制按钮
-        actions = QHBoxLayout()
-
-        self.start_btn = QPushButton(
-            "开始监听并自动按空格"
-        )
-
-        self.start_btn.clicked.connect(
-            self.start_listening
-        )
-
-        self.stop_btn = QPushButton(
-            "停止"
-        )
-
-        self.stop_btn.clicked.connect(
-            self.stop_listening
-        )
-
-        self.stop_btn.setEnabled(False)
-
-        actions.addWidget(
-            self.start_btn
-        )
-
-        actions.addWidget(
-            self.stop_btn
-        )
-
-        root.addLayout(actions)
-
-        # 状态信息
-        self.status_label = QLabel(
-            "状态：待机"
-        )
-
-        self.level_label = QLabel(
-            "输入音量：—"
-        )
-
-        self.match_label = QLabel(
-            "匹配度：—"
-        )
-
-        root.addWidget(
-            self.status_label
-        )
-
-        root.addWidget(
-            self.level_label
-        )
-
-        root.addWidget(
-            self.match_label
-        )
-
-        # 使用说明
-        note = QLabel(
-            "录制方法：点击录制后，在 3 秒内让游戏播放一次上鱼声音。"
-            "程序会自动截取其中较明显的 0.45 秒片段。"
-            "录制时尽量不要有其他音效。\n\n"
-            "悬浮窗：点击桌面上的 🎣 按钮展开控制面板。"
-            "主窗口最小化后，监听仍然继续。"
-        )
-
-        note.setWordWrap(True)
-
-        root.addWidget(note)
-
-        # 加载已有模板
-        if TEMPLATE_PATH.exists():
-
+    def toggle_preview(self):
+        if not self.previewing:
             try:
+                self.ensure_capture()
+                self.previewing = True
+                self.preview_button.setText("停止画面预览")
+                self.select_button.setEnabled(True)
+                self.status.setText("状态：画面预览已启动。请确认不是黑屏。")
+            except Exception as exc:
+                QMessageBox.critical(self, "屏幕捕获失败", str(exc))
+        elif not self.running:
+            self.previewing = False
+            self.preview_button.setText("启动画面预览")
+            self.select_button.setEnabled(False)
+            self.capture.stop()
+            self.status.setText("状态：预览已停止。")
 
-                self.template, _ = sf.read(
-                    str(TEMPLATE_PATH),
-                    dtype="float32"
-                )
-
-                if self.template.ndim == 2:
-                    self.template = self.template.mean(
-                        axis=1
-                    )
-
-                self.template_label.setText(
-                    f"已加载模板：{TEMPLATE_PATH.name}"
-                )
-
-            except Exception:
-
-                self.template = None
-
-        # 创建悬浮窗
-        self.floating = FloatingPanel(self)
-
-        self.floating.show()
-
-    # --------------------------------------------------------
-    # 模板录制
-    # --------------------------------------------------------
-
-    def record_template(self):
-
-        if self.worker and self.worker.isRunning():
-
-            QMessageBox.warning(
-                self,
-                "提示",
-                "请先停止监听再录制模板。"
-            )
-
+    def tick(self):
+        if self.capture.camera is None:
             return
-
-        if self.recorder and self.recorder.isRunning():
+        frame = self.capture.read()
+        if frame is None:
             return
-
-        self.record_btn.setEnabled(False)
-
-        self.status_label.setText(
-            "状态：正在录制，请在 3 秒内触发一次上鱼声音……"
-        )
-
-        self.recorder = RecorderWorker()
-
-        self.recorder.finished_recording.connect(
-            self.record_done
-        )
-
-        self.recorder.failed.connect(
-            self.record_failed
-        )
-
-        self.recorder.finished.connect(
-            self.record_thread_finished
-        )
-
-        self.recorder.start()
-
-    def record_done(self, sample, message):
-
-        if sample is not None:
-
-            self.template = sample
-
-            self.template_label.setText(
-                f"模板已保存：{TEMPLATE_PATH.name}"
-                f"（{len(sample) / TARGET_SR:.2f} 秒）"
+        self.latest_frame = frame
+        if self.previewing and self.isVisible():
+            self.preview.set_frame(frame)
+        if self.running and not self.cycle_busy and time.monotonic() >= self.next_arm_at:
+            fired = self.detector.process(
+                frame, self.sensitivity.value(), self.confirm_frames.value()
             )
-
-        self.status_label.setText(
-            "状态：" + message
-        )
-
-    def record_failed(self, message):
-
-        self.status_label.setText(
-            "状态：录制失败"
-        )
-
-        QMessageBox.critical(
-            self,
-            "录制失败",
-            message
-        )
-
-    def record_thread_finished(self):
-
-        self.record_btn.setEnabled(True)
-
-    # --------------------------------------------------------
-    # 开始监听
-    # --------------------------------------------------------
-
-    def start_listening(self):
-
-        if self.template is None:
-
-            QMessageBox.warning(
-                self,
-                "缺少模板",
-                "请先录制鱼漂上鱼声音。"
+            self.metrics.setText(
+                f"变化分数：{self.detector.last_score:.3f}    "
+                f"动态阈值：{self.detector.last_threshold:.3f}    "
+                f"区域运动：{self.detector.last_motion:.3f}"
             )
+            if fired:
+                self.begin_reel_cycle()
 
+    def begin_roi(self):
+        if self.latest_frame is None:
+            QMessageBox.information(self, "提示", "先启动预览并等待画面出现。")
             return
+        self.preview.begin_selection()
+        self.status.setText("状态：请在预览图上拖动鼠标，框选鱼漂和附近少量水面。")
 
-        if self.worker and self.worker.isRunning():
+    def on_roi_selected(self, roi):
+        self.roi = roi
+        self.detector.set_roi(roi)
+        self.roi_status.setText(
+            f"鱼漂区域：x={roi[0]}, y={roi[1]}, 宽={roi[2]}, 高={roi[3]}"
+        )
+        self.status.setText("状态：区域已设置。建议先观察鱼漂正常漂浮时的变化分数。")
+
+    def start_fishing(self):
+        if self.roi is None:
+            QMessageBox.warning(self, "尚未框选鱼漂", "请先启动预览并框选鱼漂区域。")
             return
+        try:
+            self.ensure_capture()
+        except Exception as exc:
+            QMessageBox.critical(self, "屏幕捕获失败", str(exc))
+            return
+        self.running = True
+        self.previewing = True
+        self.detector.set_roi(self.roi)
+        self.next_arm_at = time.monotonic() + self.cast_settle.value()
+        self.cycle_busy = False
+        self.start_button.setEnabled(False)
+        self.stop_button.setEnabled(True)
+        self.preview_button.setText("停止画面预览")
+        self.status.setText("状态：已启动，等待鱼漂稳定后开始检测。")
 
-        self.worker = AudioWorker(
-            self.template.copy(),
-            self.threshold.value(),
-            self.cooldown.value(),
-            self.second_delay.value()
-        )
+    def stop_fishing(self):
+        self.running = False
+        self.cycle_busy = False
+        self.detector.reset()
+        self.start_button.setEnabled(True)
+        self.stop_button.setEnabled(False)
+        self.status.setText("状态：已停止。")
+        if not self.previewing:
+            self.capture.stop()
 
-        self.worker.status.connect(
-            self.on_status
-        )
+    def begin_reel_cycle(self):
+        now = time.monotonic()
+        if now - self.last_bite_at < self.cooldown.value():
+            return
+        self.last_bite_at = now
+        self.cycle_busy = True
+        self.status.setText("状态：检测到鱼漂动态变化，正在起杆……")
+        try:
+            pyautogui.press("space")
+        except Exception as exc:
+            self.cycle_busy = False
+            self.status.setText(f"按键失败：{exc}")
+            return
+        QTimer.singleShot(int(self.recast_delay.value() * 1000), self.cast_again)
 
-        self.worker.level.connect(
-            self.on_level
-        )
+    def cast_again(self):
+        if not self.running:
+            self.cycle_busy = False
+            return
+        try:
+            pyautogui.press("space")
+            self.detector.reset()
+            self.next_arm_at = time.monotonic() + self.cast_settle.value()
+            self.status.setText("状态：已重新抛竿，等待鱼漂稳定。")
+        except Exception as exc:
+            self.status.setText(f"重新抛竿失败：{exc}")
+        self.cycle_busy = False
 
-        self.worker.detected.connect(
-            self.on_detected
-        )
-
-        self.worker.failed.connect(
-            self.on_failed
-        )
-
-        self.worker.finished.connect(
-            self.on_worker_finished
-        )
-
-        self.start_btn.setEnabled(False)
-        self.stop_btn.setEnabled(True)
-
-        self.floating.set_running(True)
-
-        self.status_label.setText(
-            "状态：正在启动监听……"
-        )
-
-        self.worker.start()
-
-    # --------------------------------------------------------
-    # 停止监听
-    # --------------------------------------------------------
-
-    def stop_listening(self):
-
-        if self.worker and self.worker.isRunning():
-
-            self.worker.stop()
-
-            self.status_label.setText(
-                "状态：正在停止……"
-            )
-
-            # 不阻塞界面等待；线程退出后会更新按钮状态
-
-        else:
-
-            self.set_idle()
-
-    def on_worker_finished(self):
-
-        self.set_idle()
-
-    def set_idle(self):
-
-        self.start_btn.setEnabled(True)
-        self.stop_btn.setEnabled(False)
-
-        self.floating.set_running(False)
-
-        if self.status_label.text() == "状态：正在停止……":
-            self.status_label.setText(
-                "状态：已停止"
-            )
-
-    # --------------------------------------------------------
-    # 状态同步
-    # --------------------------------------------------------
-
-    def on_status(self, message):
-
-        self.status_label.setText(
-            "状态：" + message
-        )
-
-        self.floating.update_status(
-            message
-        )
-
-    def on_level(self, value):
-
-        self.level_label.setText(
-            f"输入音量：{value:.4f}"
-        )
-
-        self.floating.update_level(
-            value
-        )
-
-    def on_detected(self, score):
-
-        self.match_label.setText(
-            f"匹配度：{score:.3f} — 已发送空格键"
-        )
-
-        self.floating.update_match(
-            score
-        )
-
-    def on_failed(self, message):
-
-        self.status_label.setText(
-            "状态：发生错误"
-        )
-
-        self.floating.update_status(
-            "发生错误"
-        )
-
-        QMessageBox.critical(
-            self,
-            "运行错误",
-            message
-        )
-
-    # --------------------------------------------------------
-    # 关闭程序
-    # --------------------------------------------------------
+    def check_hotkey(self):
+        try:
+            down = bool(ctypes.windll.user32.GetAsyncKeyState(0x77) & 0x8000)
+            if down and not self.f8_down:
+                if self.running:
+                    self.stop_fishing()
+                elif self.roi is not None:
+                    self.start_fishing()
+            self.f8_down = down
+        except Exception:
+            pass
 
     def closeEvent(self, event):
-
-        if self.worker and self.worker.isRunning():
-
-            self.worker.stop()
-            self.worker.wait()
-
-        if self.recorder and self.recorder.isRunning():
-
-            self.recorder.wait()
-
-        self.floating.close()
-
+        self.running = False
+        self.timer.stop()
+        self.hotkey_timer.stop()
+        self.capture.stop()
         event.accept()
 
 
-# ============================================================
-# 8. 程序入口
-# ============================================================
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())
+
 
 if __name__ == "__main__":
-
-    app = QApplication(sys.argv)
-
-    window = MainWindow()
-
-    window.show()
-
-    sys.exit(app.exec())
+    main()
